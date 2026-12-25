@@ -1340,7 +1340,8 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
        LMCache server pulls data via device handles), or
        ``engine_driven`` (force the worker-side gather/scatter copy
        path). Overrides the ``LMCACHE_MP_TRANSFER_MODE`` env var when
-       set.
+       set. With ``auto``, a worker whose platform refuses to export the KV
+       cache falls back to ``engine_driven``; see :ref:`mp-transfer-mode`.
    * - ``lmcache.mp.isolated_ipc``
      - ``false``
      - Assume the vLLM workers and the LMCache server run in containers

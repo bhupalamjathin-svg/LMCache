@@ -154,6 +154,22 @@ def _resolve_mode(mode: "str | MPTransferMode | None") -> MPTransferMode:
         ) from exc
 
 
+def is_auto_transfer_mode(mode: "str | MPTransferMode | None") -> bool:
+    """Whether ``mode`` leaves the choice of transfer path to LMCache.
+
+    Args:
+        mode: The configured mode. ``None`` consults
+            ``LMCACHE_MP_TRANSFER_MODE``, like :func:`create_transfer_context`.
+
+    Returns:
+        ``True`` for ``auto``, ``False`` when the user named a path.
+
+    Raises:
+        ValueError: If the mode string is unknown.
+    """
+    return _resolve_mode(mode) is MPTransferMode.AUTO
+
+
 def _build_lmcache_driven_context(
     device_type: str,
     instance_id: int,
@@ -628,6 +644,8 @@ class LMCacheDrivenTransferContext(TransferContext):
                 or ``None`` to use the server default.
 
         Raises:
+            KVCacheExportError: If the platform refuses to export the KV
+                caches. Nothing was sent to the server.
             RuntimeError: If event IPC is unsupported for the KV-cache device,
                 or FD-bearing wrappers have no channel path or require fd
                 delivery on an unsupported platform.

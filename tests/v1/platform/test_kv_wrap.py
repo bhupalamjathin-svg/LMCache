@@ -114,6 +114,31 @@ def test_wrap_kv_caches_releases_partial_wrappers_on_failure(
     assert unlinked == ["seg-1"]
 
 
+@pytest.mark.parametrize(
+    "platform_error, reported",
+    [
+        (torch.OutOfMemoryError("cannot export"), kv_wrap.KVCacheExportError),
+        (ValueError("bad layout"), ValueError),
+    ],
+)
+def test_wrap_kv_caches_tells_export_failures_from_bad_input(
+    monkeypatch: pytest.MonkeyPatch,
+    platform_error: Exception,
+    reported: type[Exception],
+) -> None:
+    """Only a platform refusal is a KVCacheExportError; its cause is kept."""
+
+    def refuse(_value: Any) -> Any:
+        raise platform_error
+
+    monkeypatch.setattr(kv_wrap, "wrap_one_kv_cache", refuse)
+
+    with pytest.raises(reported, match=str(platform_error)) as caught:
+        kv_wrap.wrap_kv_caches({"layer.0": torch.zeros(1)})
+
+    assert type(caught.value) is reported
+
+
 class _FdWrapper(DeviceIPCWrapper):
     """Exporter-side wrapper whose handle is a process-local fd."""
 

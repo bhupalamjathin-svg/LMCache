@@ -30,6 +30,14 @@ from lmcache.v1.platform.fd_channel import FdChannelClient
 logger = init_logger(__name__)
 
 
+class KVCacheExportError(RuntimeError):
+    """The platform refused to export a KV cache for another process.
+
+    The memory itself is usable by the worker, so a transfer that copies
+    through the worker (engine-driven) still works.
+    """
+
+
 def wrap_one_kv_cache(tensor: torch.Tensor) -> Any:
     """Dispatch by the layer KVCache's device type via the platform registry.
 
@@ -55,6 +63,11 @@ def wrap_kv_caches(kv_caches: dict[str, torch.Tensor]) -> KVCache:
 
     Returns:
         The list of per-layer IPC wrappers, ready for the msgspec wire.
+
+    Raises:
+        KVCacheExportError: If the platform refuses to export a tensor, for
+            example CUDA IPC on WSL2. The original error is its cause.
+        ValueError: If a tensor's layout cannot be described to the server.
     """
     # Emit a per-layer (name, shape, dtype) summary so the operator can
     # verify the exact layer set & tensor geometry being shipped to the
@@ -81,6 +94,11 @@ def wrap_kv_caches(kv_caches: dict[str, torch.Tensor]) -> KVCache:
     try:
         for value in kv_caches.values():
             wrappers.append(wrap_one_kv_cache(value))
+    except RuntimeError as exc:
+        _release_partial_kv_wrappers(wrappers)
+        raise KVCacheExportError(
+            f"Cannot export the KV cache to the LMCache server: {exc}"
+        ) from exc
     except BaseException:
         _release_partial_kv_wrappers(wrappers)
         raise

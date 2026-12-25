@@ -354,6 +354,11 @@ The server picks which paths to load via ``--supported-transfer-mode``:
   type can connect without manual configuration; the server has no
   upfront knowledge of the connecting worker's device.
 
+Some platforms with CUDA devices can refuse to export a KV cache to another
+process; CUDA IPC on WSL2 is one example. A vLLM worker in the default ``auto``
+mode then logs a warning and falls back to the engine-driven path, so start the
+server with ``--supported-transfer-mode auto`` there.
+
 When the engine-driven path is loaded (``auto`` or ``engine_driven``), the
 server offers workers one of two engine-driven transports:
 

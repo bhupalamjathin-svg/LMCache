@@ -48,7 +48,7 @@ from lmcache.v1.platform.ipc_policy import (
     set_isolated_ipc,
     set_use_vmm_api,
 )
-from lmcache.v1.transport.errors import MPServerUnavailableError
+from lmcache.v1.transport.errors import MPRequestError, MPServerUnavailableError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -967,6 +967,80 @@ def test_register_kv_caches_cpu_submits_engine_driven_context_registration(
     (payload,) = req_client.register_kv_cache_engine_driven_context.call_args.args
     assert payload.worker_set_id == expected_set_id
     assert adapter.create_recorded_event() is None
+
+
+@pytest.fixture
+def unexportable_kv(monkeypatch: pytest.MonkeyPatch) -> dict[str, torch.Tensor]:
+    """KV caches of a device whose ``auto`` mode is lmcache_driven, but whose
+    memory the platform refuses to export (e.g. CUDA IPC on WSL2)."""
+    # First Party
+    from lmcache.v1.client import worker_transfer
+    from lmcache.v1.platform.devices.cpu import CpuDeviceSpec
+    from lmcache.v1.platform.kv_wrap import KVCacheExportError
+    from lmcache.v1.platform.transfer_mode import MPTransferMode
+
+    def refuse_export(kv_caches: dict[str, torch.Tensor]) -> None:
+        raise KVCacheExportError("CUDA_ERROR_OUT_OF_MEMORY")
+
+    monkeypatch.setattr(
+        CpuDeviceSpec,
+        "default_mp_transfer_mode",
+        lambda self: MPTransferMode.LMCACHE_DRIVEN,
+    )
+    monkeypatch.setattr(worker_transfer, "wrap_kv_caches", refuse_export)
+    monkeypatch.setattr(worker_transfer, "_supports_async_primitives", lambda: False)
+    monkeypatch.setattr(
+        worker_transfer, "get_event_ipc_backend", lambda device: MagicMock()
+    )
+    return {"layer.0": torch.randn(2, 8, 4, 2, 8)}
+
+
+def test_auto_mode_registers_engine_driven_when_kv_cannot_be_exported(
+    fake_adapter, unexportable_kv
+):
+    """``auto`` serves through the copy path instead of failing the engine."""
+    adapter, req_client, _ = fake_adapter
+
+    adapter.register_kv_caches(unexportable_kv)
+
+    req_client.register_kv_cache_engine_driven_context.assert_called_once()
+    req_client.register_kv_cache.assert_not_called()
+
+
+def test_explicit_lmcache_driven_mode_reports_export_failure(
+    fake_adapter, unexportable_kv
+):
+    """A mode the user asked for is never replaced."""
+    # First Party
+    from lmcache.v1.platform.kv_wrap import KVCacheExportError
+
+    _, req_client, _ = fake_adapter
+    adapter = _make_worker_adapter(
+        extra_config={"lmcache.mp.mp_transfer_mode": "lmcache_driven"}
+    )
+
+    with pytest.raises(KVCacheExportError, match="CUDA_ERROR_OUT_OF_MEMORY"):
+        adapter.register_kv_caches(unexportable_kv)
+
+    req_client.register_kv_cache_engine_driven_context.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError("no reply"),
+        MPRequestError("UNIMPLEMENTED", "not enabled on this server"),
+    ],
+)
+def test_auto_mode_fallback_failure_names_the_server_option(
+    fake_adapter, unexportable_kv, failure
+):
+    """A default server does not serve the copy path; the error says what to do."""
+    adapter, _, future = fake_adapter
+    future.result.side_effect = failure
+
+    with pytest.raises(ConnectionError, match="--supported-transfer-mode auto"):
+        adapter.register_kv_caches(unexportable_kv)
 
 
 def test_worker_set_id_requires_a_string(fake_adapter):

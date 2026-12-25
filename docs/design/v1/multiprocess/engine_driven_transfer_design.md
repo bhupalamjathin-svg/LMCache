@@ -155,6 +155,12 @@ engine-driven):
     `AsyncEngineDrivenTransferContext`
   - otherwise → `EngineDrivenTransferContext` (synchronous fallback)
 
+A platform can still refuse the export that lmcache-driven registration needs
+(CUDA IPC on WSL2). `wrap_kv_caches()` reports that as `KVCacheExportError`
+before anything reaches the server. If the configured mode is `auto`, the vLLM
+adapter then registers an engine-driven context instead. An explicit
+`lmcache_driven` is never replaced: the error reaches the caller.
+
 It also validates that all KV cache tensors share one device type and rejects
 mixed-device configurations by raising an error.
 

@@ -39,6 +39,7 @@ from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     TransferContext,
     create_transfer_context,
+    is_auto_transfer_mode,
 )
 from lmcache.v1.common.custom_types import (
     KV_EVENT_KIND_REMOVED,
@@ -67,7 +68,9 @@ from lmcache.v1.common.utils import (
 )
 from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 from lmcache.v1.platform.ipc_policy import set_ipc_policy
-from lmcache.v1.transport.errors import REQUEST_FAILURES
+from lmcache.v1.platform.kv_wrap import KVCacheExportError
+from lmcache.v1.platform.transfer_mode import MPTransferMode
+from lmcache.v1.transport.errors import REQUEST_FAILURES, MPRequestError
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -1764,38 +1767,38 @@ class LMCacheMPWorkerAdapter:
 
     def _create_transfer_context(self, kv_caches: dict) -> TransferContext:
         """Build the worker-side transfer context; subclasses swap transports."""
+        return self._create_transfer_context_for_mode(kv_caches, self._mp_transfer_mode)
+
+    def _create_transfer_context_for_mode(
+        self, kv_caches: dict, mode: str | None
+    ) -> TransferContext:
+        """Build the built-in transfer context for one ``mp_transfer_mode``."""
         return create_transfer_context(
             kv_caches,
             instance_id=self.instance_id,
             req_client=self.req_client,
-            mode=self._mp_transfer_mode,
+            mode=mode,
             fd_channel_path=fd_channel_path_for_url(self._server_url),
             worker_set_id=self._worker_set_id,
         )
 
-    def _send_register_kv_caches_request(
+    def _register_transfer_context(
         self,
+        transfer_ctx: TransferContext,
         kv_caches: dict[str, torch.Tensor],
-    ) -> bool:
-        """Submit a REGISTER_KV_CACHE request and wait for the response.
-
-        Shared by the public ``register_kv_caches`` entry point and the
-        heartbeat recovery path (``_reregister_kv_caches_callback``).
+    ) -> None:
+        """Register ``kv_caches`` through a context that is not published yet.
 
         Args:
+            transfer_ctx: The context to register. Closed if the server does
+                not respond.
             kv_caches: The KV cache dict to register.
 
-        Returns:
-            ``True`` once the new context is published; ``False`` if
-            shutdown started while it was registering, in which case it is
-            unregistered and closed here instead.
-
         Raises:
+            KVCacheExportError: if the platform refuses to export the caches.
             ConnectionError: if the server does not respond within
                 mq_timeout.
         """
-        self.kv_caches = kv_caches
-        transfer_ctx = self._create_transfer_context(kv_caches)
         layout_hints = self._layout_hints
         try:
             # Register before publishing: a context becomes visible to the
@@ -1827,6 +1830,56 @@ class LMCacheMPWorkerAdapter:
                 "register_kv_caches within "
                 f"{self._mq_timeout}s. Is the server running?"
             ) from None
+
+    def _send_register_kv_caches_request(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+    ) -> bool:
+        """Submit a REGISTER_KV_CACHE request and wait for the response.
+
+        Shared by the public ``register_kv_caches`` entry point and the
+        heartbeat recovery path (``_reregister_kv_caches_callback``).
+
+        Args:
+            kv_caches: The KV cache dict to register.
+
+        Returns:
+            ``True`` once the new context is published; ``False`` if
+            shutdown started while it was registering, in which case it is
+            unregistered and closed here instead.
+
+        Raises:
+            KVCacheExportError: if the platform refuses to export the caches
+                and the user asked for lmcache_driven transfer.
+            ConnectionError: if the server does not respond within
+                mq_timeout, or refuses the engine_driven fallback.
+        """
+        self.kv_caches = kv_caches
+        transfer_ctx = self._create_transfer_context(kv_caches)
+        try:
+            self._register_transfer_context(transfer_ctx, kv_caches)
+        except KVCacheExportError as exc:
+            transfer_ctx.close()
+            if not is_auto_transfer_mode(self._mp_transfer_mode):
+                raise
+            logger.warning(
+                "%s. Falling back to engine_driven transfer, which copies KV "
+                "through the worker and is slower.",
+                exc,
+            )
+            transfer_ctx = self._create_transfer_context_for_mode(
+                kv_caches, MPTransferMode.ENGINE_DRIVEN.value
+            )
+            try:
+                self._register_transfer_context(transfer_ctx, kv_caches)
+            except (ConnectionError, MPRequestError) as fallback_exc:
+                transfer_ctx.close()
+                raise ConnectionError(
+                    "This worker cannot export its KV cache, and the LMCache "
+                    "server did not accept engine_driven transfer instead: "
+                    f"{fallback_exc}. Start the server with "
+                    "--supported-transfer-mode auto."
+                ) from fallback_exc
         with self._transfer_ctx_lock:
             published = not self._shutdown_started
             if published:
